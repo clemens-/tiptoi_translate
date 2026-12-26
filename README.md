@@ -57,7 +57,7 @@ unzip the result into `03_transcripts/{book}/`.
 
 | Option | Meaning |
 |---|---|
-| `--language fr\|ch\|vo\|by\|nd` | French, Swiss German, Vogtlandish, Bavarian, Low German (default: `fr`) |
+| `--language fr\|ch\|chs\|vo\|by\|nd` | French, Swiss German, Swiss German via Suisse Speech (paid, real dialect), Vogtlandish, Bavarian, Low German (default: `fr`) |
 | `--limit 10` | test run with the first 10 tracks |
 | `--offline` | transcribe locally instead of on Colab |
 | `--whisper-model` | `tiny`, `base`, `small`, `medium`, `large-v3-turbo` (default: `small`) |

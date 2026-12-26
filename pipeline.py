@@ -34,7 +34,7 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
-from resemblyzer import VoiceEncoder, preprocess_wav
+from resemblyzer import preprocess_wav
 from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
 from sklearn.preprocessing import normalize
@@ -44,6 +44,9 @@ import edge_tts
 from faster_whisper import WhisperModel
 
 from claude_cli import ClaudeEmpty, ClaudeError, ClaudeTruncated, ask_claude
+from stimm_encoder import lade_encoder
+import suisse_speech
+from suisse_speech import SuisseAbbruch, ist_suisse, schluessel, synthese
 
 load_dotenv()
 
@@ -134,6 +137,13 @@ LANG_CONFIG = {
             "wie man es spricht (phonetisch für TTS). "
             "Antworte nur mit der Übersetzung, ohne Erklärungen."
         ),
+    },
+    "chs": {   # Schweizerdeutsch über Suisse Speech, Dialekt und Prompts in suisse_speech.py
+        "voices": suisse_speech.STIMMEN,
+        "suffix": "_chs",
+        "label": "CH (Suisse Speech)",
+        "ziel": suisse_speech.ZIEL,
+        "system_prompt": suisse_speech.PROMPT,
     },
     "vo": {
         "voices": [
@@ -307,7 +317,7 @@ def cluster_speakers(ogg_files: list[Path], num_voices: int) -> tuple[dict[str, 
     """Speaker-Clustering via resemblyzer GE2E Embeddings + KMeans.
     Gibt (voice_map, best_k, best_score) zurück."""
     print(f"  Lade resemblyzer Modell...", flush=True)
-    encoder = VoiceEncoder(device="cpu")
+    encoder = lade_encoder()
 
     embeddings: dict[str, np.ndarray] = {}
     for i, ogg in enumerate(ogg_files, 1):
@@ -331,7 +341,7 @@ def cluster_speakers(ogg_files: list[Path], num_voices: int) -> tuple[dict[str, 
     stems = list(embeddings.keys())
     X     = normalize(np.stack(list(embeddings.values())))
 
-    max_k = min(7, len(stems) - 1)
+    max_k = min(7, len(stems) - 1, num_voices)   # nie mehr Gruppen als Stimmen
     best_k, best_score = 1, -1.0
     for k in range(2, max_k + 1):
         km    = KMeans(n_clusters=k, random_state=0, n_init="auto").fit(X)
@@ -340,9 +350,12 @@ def cluster_speakers(ogg_files: list[Path], num_voices: int) -> tuple[dict[str, 
             best_k, best_score = k, score
 
     km = KMeans(n_clusters=best_k, random_state=0, n_init="auto").fit(X)
-    voice_map = {stem: int(lbl) for stem, lbl in zip(stems, km.labels_)}
+    # Nach Häufigkeit nummerieren: Sprecher 0 = häufigste Stimme im Buch
+    nach_haeufigkeit = Counter(int(lbl) for lbl in km.labels_).most_common()
+    neu       = {lbl: i for i, (lbl, _) in enumerate(nach_haeufigkeit)}
+    voice_map = {stem: neu[int(lbl)] for stem, lbl in zip(stems, km.labels_)}
 
-    counts = [int((km.labels_ == i).sum()) for i in range(best_k)]
+    counts = [n for _, n in nach_haeufigkeit]
     print(f"  {best_k} Sprecher erkannt (Silhouette {best_score:.2f}):")
     for i, n in enumerate(counts):
         print(f"    Gruppe {i}: {n} Dateien")
@@ -350,11 +363,22 @@ def cluster_speakers(ogg_files: list[Path], num_voices: int) -> tuple[dict[str, 
     return voice_map, best_k, best_score
 
 
+def _nur_testlauf(speakers_file: Path, total: int) -> bool:
+    """True, wenn speakers.json aus einem kleineren --limit-Lauf stammt und die übrigen Dateien nicht kennt."""
+    if not speakers_file.exists():
+        return False
+    data = json.loads(speakers_file.read_text(encoding="utf-8"))
+    if "files" in data:
+        return data["files"] < total
+    return len(data.get("voice_map", {})) < total / 2   # ältere Datei ohne Anzahl
+
+
 def save_speakers(voice_map: dict[str, int], speakers_file: Path,
-                  num_speakers: int, silhouette: float) -> None:
+                  num_speakers: int, silhouette: float, files: int) -> None:
     """Speichert Sprecher-Zuordnung sprach-unabhängig als JSON."""
     data = {
         "num_speakers": num_speakers,
+        "files": files,   # Anzahl untersuchter Dateien, siehe _nur_testlauf
         "silhouette":   round(silhouette, 3),
         "voice_map":    voice_map,
     }
@@ -576,11 +600,16 @@ async def tts_one(fr_text: str, mp3_file: Path, voice: str, retries: int = 3) ->
     part = mp3_file.with_name(mp3_file.name + ".part")
     for attempt in range(1, retries + 1):
         try:
-            communicator = edge_tts.Communicate(fr_text, voice=voice)
-            await communicator.save(str(part))
+            if ist_suisse(voice):
+                part.write_bytes(await asyncio.to_thread(synthese, fr_text, voice))
+            else:
+                communicator = edge_tts.Communicate(fr_text, voice=voice)
+                await communicator.save(str(part))
             if part.exists() and part.stat().st_size > 0:
                 part.replace(mp3_file)
                 return True
+        except SuisseAbbruch:
+            raise
         except Exception as e:
             last_err = e
         part.unlink(missing_ok=True)
@@ -609,7 +638,7 @@ def _get_speech_timing(stem: str, transcripts_dir: Path) -> tuple[float, float, 
 def convert_to_ogg(mp3_file: Path, ogg_file: Path):
     subprocess.run(
         [
-            "ffmpeg", "-y", "-i", str(mp3_file),
+            "ffmpeg", "-nostdin", "-y", "-i", str(mp3_file),
             "-af", TTS_TRIM_FILTER,
             "-c:a", "libvorbis",
             "-ac", OGG_CHANNELS,
@@ -648,7 +677,7 @@ def mix_with_original(original_ogg: Path, mp3_file: Path, ogg_out: Path,
     parts.append(f"{labels}concat=n={labels.count('[')}:v=0:a=1[out]")
     filt = ";".join(parts)
 
-    cmd = ["ffmpeg", "-y"]
+    cmd = ["ffmpeg", "-nostdin", "-y"]
     for inp in inputs:
         cmd += ["-i", inp]
     cmd += ["-filter_complex", filt, "-map", "[out]",
@@ -668,6 +697,8 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
     if not gme_path.exists():
         print(f"Fehler: Datei nicht gefunden: {gme_path}")
         sys.exit(1)
+    if ist_suisse(voice_override or LANG_CONFIG[language]["voices"][0]):
+        schluessel()   # fehlt er, gleich abbrechen statt erst nach der Transkription
 
     # GME-Datei umbenennen: Umlaute + Leerzeichen entfernen
     def _sanitize(name: str) -> str:
@@ -780,14 +811,18 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
         voice_map: dict[str, int] = {}
         print(f"── Schritt 2: Stimme manuell: {voice_override} ──\n")
     else:
-        existing = load_speakers(speakers_file)
+        if offline and _nur_testlauf(speakers_file, total):
+            print("  speakers.json stammt aus einem kürzeren Testlauf → Sprecher-Analyse neu")
+            existing = None
+        else:
+            existing = load_speakers(speakers_file)
         if existing is not None:
             print(f"── Schritt 2: Sprecher-Profil vorhanden → übersprungen (speakers.json) ──\n")
             voice_map = existing
         elif offline:
             print(f"── Schritt 2: Sprecher-Analyse lokal ({total} Dateien, resemblyzer) ──")
             voice_map, n_spk, sil = cluster_speakers(ogg_files, num_voices=len(voices))
-            save_speakers(voice_map, speakers_file, n_spk, sil)
+            save_speakers(voice_map, speakers_file, n_spk, sil, total)
             print()
         else:
             print(f"── Schritt 2: Kein speakers.json – alle Dateien erhalten Stimme 0 ──\n")
@@ -1095,6 +1130,8 @@ def main():
     args = parser.parse_args()
     try:
         asyncio.run(run(Path(args.gme), args.language, args.voice, args.whisper_model, args.limit, args.skip_assemble, args.offline, args.use_patcher, args.use_patcher_sl, args.min_k, args.fast_tts))
+    except SuisseAbbruch as e:
+        sys.exit(f"\n✗ Suisse Speech: {e}\n  Danach denselben Befehl erneut starten, fertige Schritte werden übersprungen.")
     except ClaudeError as e:
         sys.exit(f"\n✗ Übersetzung abgebrochen: {e}\n  Später denselben Befehl erneut starten, fertige Schritte werden übersprungen.")
 
