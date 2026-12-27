@@ -64,7 +64,7 @@ TTTOOL          = "tttool"
 DEFAULT_LANGUAGE = "fr"
 DEFAULT_WHISPER  = "small"
 CPU_THREADS      = int(os.getenv("TIPTOI_CPU_THREADS") or 6)   # Whisper: so viele wie echte Kerne
-PIPELINE_VERSION     = "v45"  # wird an alle erzeugten Dateinamen angehängt
+PIPELINE_VERSION     = "v46"  # wird an alle erzeugten Dateinamen angehängt
 NOISE_MIX_MIN_SEC    = 0.5    # Geräusch vorne < dieser Wert → kein Mix, nur TTS
 NOISE_TAIL_MIN_SEC   = 1.2    # Geräusch hinten: kürzere Reste sind meist abgeschnittene deutsche Wörter
 TTS_PARALLEL         = 4      # gleichzeitige edge-tts-Anfragen (nur mit --fast-tts)
@@ -87,6 +87,7 @@ MIN_RESUME_VERSION   = 29     # v29-Transkripte weiterhin gültig (kein Whisper-
                                # v43: Geräusche und Musik bleiben erhalten (klang.py)
                                # v44: Rauschsperre für den Hintergrund (klang.py v2)
                                # v45: Aussprache-Liste für Suisse Speech (suisse_speech.py)
+                               # v46: Sprache und Musik aneinandergehängt statt gemischt (klang.py)
 
 # Tiptoi-kompatibles OGG-Format (Mono, 22050 Hz)
 OGG_CHANNELS   = "1"
@@ -897,8 +898,7 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
 
     # Schritt 3b: Geräusche, Lieder und Hintergrundmusik erkennen
     klang_daten: dict[str, dict] = {}
-    bett_dir  = transcripts_dir / "hintergrund"
-    mix_datei = tts_dir / "mix.json"   # Spuren, deren OGG schon gemischt ist
+    mix_datei = tts_dir / "mix.json"   # Spuren, deren OGG schon zusammengesetzt ist
     gemischt: dict[str, int] = json.loads(mix_datei.read_text(encoding="utf-8")) if mix_datei.exists() else {}
     if keep_sounds:
         print(f"\n── Schritt 3b: Sprache von Geräuschen trennen ──", flush=True)
@@ -909,9 +909,12 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
             return f.read_text(encoding="utf-8") if f else ""
 
         klang_daten = klang.einordnen(ogg_files, _text, klang_json, CPU_THREADS)
-        klang.trennen(ogg_files, klang_daten, bett_dir, klang_json, CPU_THREADS)
+        klang.trennen(ogg_files, klang_daten, klang_json, CPU_THREADS)
+        klang.nachhoeren(ogg_files, klang_daten, _text, klang_json, lambda: WhisperModel(
+            whisper_model, device="cpu", compute_type="int8", cpu_threads=CPU_THREADS, num_workers=1))
+        gc.collect()
         arten = Counter(klang_daten[f.stem]["art"] for f in ogg_files)
-        print(f"  {arten['klang']} Geräusche/Lieder (Original bleibt), {arten['gemischt']} Sprache mit Hintergrund, "
+        print(f"  {arten['klang']} Geräusche/Lieder (Original bleibt), {arten['gemischt']} Sprache mit Musik/Geräusch, "
               f"{arten['sprache']} reine Sprache  →  {klang_json.name}", flush=True)
         nur_klang = {f.stem for f in ogg_files if klang_daten[f.stem]["art"] == "klang"}
         pending_translation = [(t, f) for t, f in pending_translation
@@ -980,13 +983,13 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
             return False
         if klang_daten.get(key, {}).get("art") == "gemischt":
             try:
-                klang.mischen(ogg_file, bett_dir / f"{key}.wav", mp3_file, ogg_out, klang_daten[key],
+                klang.zusammensetzen(ogg_file, mp3_file, ogg_out, klang_daten[key],
                               ogg_file.stat().st_size if use_patcher_sl else None)
                 gemischt[key] = klang.VERSION
                 mix_datei.write_text(json.dumps(gemischt), encoding="utf-8")
                 return True
             except (subprocess.CalledProcessError, OSError, ValueError) as e:
-                print(f"    ⚠ Mischen fehlgeschlagen ({e}) – nur Stimme: {ogg_file.name}", flush=True)
+                print(f"    ⚠ Zusammensetzen fehlgeschlagen ({e}) – nur Stimme: {ogg_file.name}", flush=True)
         if mp3_file.exists():
             try:
                 timing = _get_speech_timing(key, transcripts_dir)

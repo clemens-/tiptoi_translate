@@ -1,5 +1,14 @@
 # Changelog – pipeline.py / Skripte / Notebooks
 
+## pipeline.py v46 + klang.py v5 – 2026-12-27
+### Aneinanderhängen statt mischen
+- Sprache wird vollständig ersetzt, Musik und Geräusche ohne Sprache bleiben im Original, beides wird
+  aneinandergehängt. Unter der neuen Stimme läuft nichts mehr, Trennreste und durchgerutschte deutsche Sätze
+  sind damit weg. Rauschsperre und `hintergrund/` entfallen
+- `nachhoeren()`: sucht in den erhaltenen Klängen nach übersehenen deutschen Wörtern
+- Leise Stellen (`LEISE`) und sehr kurze Klänge (`KLANG_RAND`, `KLANG_MITTE`) werden weggelassen
+- `compose.yaml`: Buch und Sprache kommen aus `.env` (`TIPTOI_GME`, `TIPTOI_LANGUAGE`)
+
 ## pipeline.py v45 – 2026-12-27
 ### Aussprache bei Suisse Speech
 - `suisse_speech.py`: Liste `AUSSPRACHE` schreibt Wörter nur für die Aufnahme um (Kätzli → Kaetzli, -käfer → -kääfer,
