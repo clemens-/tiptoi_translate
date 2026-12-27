@@ -11,6 +11,7 @@ Hörprobe aller Stimmen (kostet ein paar Sekunden Guthaben je Stimme):
 import json
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -56,6 +57,19 @@ KURZ_BATCH_PROMPT = (
     "[1] Kurze Übersetzung\n[2] Kurze Übersetzung\nKein weiterer Text, keine Erklärungen."
 )
 
+# ─── Aussprache ───────────────────────────────────────────────────────────────
+# Die Stimme liest manches "ä" als helles "e". Andere Schreibweise nur für die Aufnahme, die Texte bleiben lesbar.
+# Per Hörprobe gewählt (2026-12-27, Baseldeutsch, vera und jonas).
+AUSSPRACHE = {"kätzli": "kaetzli", "käfer": "kääfer", "sägt": "saegt"}
+
+
+def lautschrift(text: str) -> str:
+    def ersatz(m: re.Match) -> str:
+        neu = AUSSPRACHE[m[0].lower()]
+        return neu.capitalize() if m[0][0].isupper() else neu
+    return re.sub("|".join(AUSSPRACHE), ersatz, text, flags=re.I)
+
+
 _frei = threading.BoundedSemaphore(PARALLEL)
 
 
@@ -83,7 +97,7 @@ def schluessel() -> str:
 def synthese(text: str, voice: str) -> bytes:
     """Text (Dialekt) → MP3. voice = "suisse-<dialekt>-<name>"."""
     _, dialekt, name = voice.split("-", 2)
-    body = json.dumps({"text": text, "voice": name, "language": "de-CH", "dialect": dialekt,
+    body = json.dumps({"text": lautschrift(text), "voice": name, "language": "de-CH", "dialect": dialekt,
                        "model": "studio", "style": STIL, "format": "mp3"}).encode()
     headers = {"X-API-Key": schluessel(), "Content-Type": "application/json", "User-Agent": "tiptoi-translate"}
     fehler = ""

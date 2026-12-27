@@ -9,3 +9,4 @@ resemblyzer
 setuptools<81  # webrtcvad (via resemblyzer) braucht pkg_resources
 scikit-learn
 torch
+demucs  # trennt Stimme und Hintergrund (klang.py)

@@ -21,6 +21,7 @@ Verwendung:
 """
 
 import gc
+import os
 import re
 import sys
 import json
@@ -45,6 +46,7 @@ from faster_whisper import WhisperModel
 
 from claude_cli import ClaudeEmpty, ClaudeError, ClaudeTruncated, ask_claude
 from stimm_encoder import lade_encoder
+import klang
 import suisse_speech
 from suisse_speech import SuisseAbbruch, ist_suisse, schluessel, synthese
 
@@ -61,7 +63,8 @@ COLAB_DIR       = BASE_DIR / "07_colab_upload"
 TTTOOL          = "tttool"
 DEFAULT_LANGUAGE = "fr"
 DEFAULT_WHISPER  = "small"
-PIPELINE_VERSION     = "v42"  # wird an alle erzeugten Dateinamen angehängt
+CPU_THREADS      = int(os.getenv("TIPTOI_CPU_THREADS") or 6)   # Whisper: so viele wie echte Kerne
+PIPELINE_VERSION     = "v45"  # wird an alle erzeugten Dateinamen angehängt
 NOISE_MIX_MIN_SEC    = 0.5    # Geräusch vorne < dieser Wert → kein Mix, nur TTS
 NOISE_TAIL_MIN_SEC   = 1.2    # Geräusch hinten: kürzere Reste sind meist abgeschnittene deutsche Wörter
 TTS_PARALLEL         = 4      # gleichzeitige edge-tts-Anfragen (nur mit --fast-tts)
@@ -81,6 +84,9 @@ MIN_RESUME_VERSION   = 29     # v29-Transkripte weiterhin gültig (kein Whisper-
                                # v40: Tonspuren, die nur in der 2. Audiotabelle stehen, werden mitübersetzt
                                # v41: TTS parallel, Stille gekürzt, Mix vorne+hinten nutzt TTS statt Original
                                # v42: Übersetzung über claude -p statt Mistral API
+                               # v43: Geräusche und Musik bleiben erhalten (klang.py)
+                               # v44: Rauschsperre für den Hintergrund (klang.py v2)
+                               # v45: Aussprache-Liste für Suisse Speech (suisse_speech.py)
 
 # Tiptoi-kompatibles OGG-Format (Mono, 22050 Hz)
 OGG_CHANNELS   = "1"
@@ -693,7 +699,7 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
               whisper_model: str, limit: int = 0, skip_assemble: bool = False,
               offline: bool = False, use_patcher: bool = False,
               use_patcher_sl: bool = False, min_k: int = 4,
-              fast_tts: bool = True):
+              fast_tts: bool = True, keep_sounds: bool = True):
     if not gme_path.exists():
         print(f"Fehler: Datei nicht gefunden: {gme_path}")
         sys.exit(1)
@@ -836,7 +842,7 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
 
     # Schritt 3: Whisper laden + Pass 2 – Transkription aller Dateien
     print(f"── Schritt 3: Whisper-Modell laden ({whisper_model}) ──")
-    whisper = WhisperModel(whisper_model, device="cpu", compute_type="int8", cpu_threads=2, num_workers=1)
+    whisper = WhisperModel(whisper_model, device="cpu", compute_type="int8", cpu_threads=CPU_THREADS, num_workers=1)
 
     print(f"\n── Schritt 3: Transkription ({total} Dateien) ──")
     pending_translation: list[tuple[str, Path]] = []   # (text, translation_file)
@@ -889,6 +895,48 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
         print(f"  {', '.join(_parts)}.", flush=True)
     print(f"  Whisper-Modell aus RAM entladen.", flush=True)
 
+    # Schritt 3b: Geräusche, Lieder und Hintergrundmusik erkennen
+    klang_daten: dict[str, dict] = {}
+    bett_dir  = transcripts_dir / "hintergrund"
+    mix_datei = tts_dir / "mix.json"   # Spuren, deren OGG schon gemischt ist
+    gemischt: dict[str, int] = json.loads(mix_datei.read_text(encoding="utf-8")) if mix_datei.exists() else {}
+    if keep_sounds:
+        print(f"\n── Schritt 3b: Sprache von Geräuschen trennen ──", flush=True)
+        klang_json = transcripts_dir / "klang.json"
+
+        def _text(stem: str) -> str:
+            f = _find_resume(transcripts_dir, stem, ".txt")
+            return f.read_text(encoding="utf-8") if f else ""
+
+        klang_daten = klang.einordnen(ogg_files, _text, klang_json, CPU_THREADS)
+        klang.trennen(ogg_files, klang_daten, bett_dir, klang_json, CPU_THREADS)
+        arten = Counter(klang_daten[f.stem]["art"] for f in ogg_files)
+        print(f"  {arten['klang']} Geräusche/Lieder (Original bleibt), {arten['gemischt']} Sprache mit Hintergrund, "
+              f"{arten['sprache']} reine Sprache  →  {klang_json.name}", flush=True)
+        nur_klang = {f.stem for f in ogg_files if klang_daten[f.stem]["art"] == "klang"}
+        pending_translation = [(t, f) for t, f in pending_translation
+                               if re.sub(r"_v\d+$", "", f.stem) not in nur_klang]
+        ogg_files = [f for f in ogg_files if f.stem not in nur_klang]
+        total = len(ogg_files)
+
+        # Vertonungen aus älteren Läufen beiseitelegen: Geräusche ganz, bei Mischungen nur das OGG
+        alt_dir, verschoben = tts_dir / "verworfen", 0
+        for f in list(tts_dir.iterdir()):
+            stem = re.sub(r"_v\d+$", "", f.stem)
+            if not f.is_file() or f.suffix not in (".mp3", ".ogg"):
+                continue
+            unpassend = f.suffix == ".ogg" and klang_daten.get(stem, {}).get("art") == "gemischt" \
+                and gemischt.get(stem) != klang.VERSION
+            if stem in nur_klang or unpassend:
+                alt_dir.mkdir(exist_ok=True)
+                if (alt_dir / f.name).exists():
+                    f.unlink()   # frühere Mischung, wird gleich neu erzeugt
+                else:
+                    f.replace(alt_dir / f.name)
+                verschoben += 1
+        if verschoben:
+            print(f"  {verschoben} alte Vertonungen nach {alt_dir.name}/ verschoben", flush=True)
+
     # Schritt 4: Pass 3 – Batch-Übersetzung (claude -p)
     print(f"\n── Schritt 4: Pass 3 – Batch-Übersetzung (claude -p) ──")
     translate_batch(pending_translation, cfg["system_prompt"], cfg["ziel"])
@@ -930,6 +978,15 @@ async def run(gme_path: Path, language: str, voice_override: str | None,
             print(f"    ⚠ Leere MP3 – lösche und überspringe: {mp3_file.name}", flush=True)
             mp3_file.unlink()
             return False
+        if klang_daten.get(key, {}).get("art") == "gemischt":
+            try:
+                klang.mischen(ogg_file, bett_dir / f"{key}.wav", mp3_file, ogg_out, klang_daten[key],
+                              ogg_file.stat().st_size if use_patcher_sl else None)
+                gemischt[key] = klang.VERSION
+                mix_datei.write_text(json.dumps(gemischt), encoding="utf-8")
+                return True
+            except (subprocess.CalledProcessError, OSError, ValueError) as e:
+                print(f"    ⚠ Mischen fehlgeschlagen ({e}) – nur Stimme: {ogg_file.name}", flush=True)
         if mp3_file.exists():
             try:
                 timing = _get_speech_timing(key, transcripts_dir)
@@ -1127,9 +1184,16 @@ def main():
         action=argparse.BooleanOptionalAction,
         help="Zufällige Pausen zwischen TTS-Anfragen überspringen (Standard: an). --no-fast-tts aktiviert die Pausen.",
     )
+    parser.add_argument(
+        "--sounds",
+        dest="keep_sounds",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Geräusche, Lieder und Hintergrundmusik erhalten, nur Sprache ersetzen (Standard: an)",
+    )
     args = parser.parse_args()
     try:
-        asyncio.run(run(Path(args.gme), args.language, args.voice, args.whisper_model, args.limit, args.skip_assemble, args.offline, args.use_patcher, args.use_patcher_sl, args.min_k, args.fast_tts))
+        asyncio.run(run(Path(args.gme), args.language, args.voice, args.whisper_model, args.limit, args.skip_assemble, args.offline, args.use_patcher, args.use_patcher_sl, args.min_k, args.fast_tts, args.keep_sounds))
     except SuisseAbbruch as e:
         sys.exit(f"\n✗ Suisse Speech: {e}\n  Danach denselben Befehl erneut starten, fertige Schritte werden übersprungen.")
     except ClaudeError as e:

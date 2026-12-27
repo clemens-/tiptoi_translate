@@ -60,6 +60,7 @@ unzip the result into `03_transcripts/{book}/`.
 | `--language fr\|ch\|chs\|vo\|by\|nd` | French, Swiss German, Swiss German via Suisse Speech (paid, real dialect), Vogtlandish, Bavarian, Low German (default: `fr`) |
 | `--limit 10` | test run with the first 10 tracks |
 | `--offline` | transcribe locally instead of on Colab |
+| `--no-sounds` | do not keep sounds, songs and background music (kept by default, see `klang.py`) |
 | `--whisper-model` | `tiny`, `base`, `small`, `medium`, `large-v3-turbo` (default: `small`) |
 | `--voice` | one edge-tts voice for everything |
 | `--skip-assemble` | stop before packing |
